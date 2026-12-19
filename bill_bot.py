@@ -4,16 +4,19 @@ Works with Pluggzy MCP and Claude AI
 """
 
 from flask import Flask, request, jsonify
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import json
 import os
 import re
+import requests
 
 app = Flask(__name__)
 
-# Configuration
-GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID", "1MUMb0QsVi5-wSJtbYRSVQpp0PLvFwcLyvfw099Jl9xo")
-LABOUR_TAB = "Labour Tracking"
+# Configuration (set these in Render -> Environment)
+SHEETS_WEBHOOK_URL = os.getenv("SHEETS_WEBHOOK_URL")  # Google Apps Script web app URL
+SHEETS_SECRET = os.getenv("SHEETS_SECRET")  # must match the secret inside the Apps Script
+WEBHOOK_KEY = os.getenv("WEBHOOK_KEY")  # if set, /webhook requires ?key=<this value>
+IST = timezone(timedelta(hours=5, minutes=30))
 
 # 52 Jewelry Products with Wage Rates (from earlier setup)
 PRODUCTS = {
@@ -149,9 +152,50 @@ def calculate_wages(products):
     return total
 
 
+def save_to_sheet(bill, sender):
+    """Append one row per product to the Labour Tracking tab. Returns True only if the sheet confirms."""
+    if not SHEETS_WEBHOOK_URL:
+        print("SHEETS_WEBHOOK_URL is not set; bill not saved")
+        return False
+
+    received_at = datetime.now(IST).strftime("%Y-%m-%d %H:%M")
+    rows = [
+        [
+            bill["date"],
+            bill["worker"],
+            p["product"],
+            p["qty"],
+            p["wage_per_piece"],
+            p["qty"] * p["wage_per_piece"],
+            p["weight"],
+            sender,
+            received_at,
+        ]
+        for p in bill["products"]
+    ]
+
+    try:
+        resp = requests.post(
+            SHEETS_WEBHOOK_URL,
+            json={"secret": SHEETS_SECRET, "rows": rows},
+            timeout=25,
+        )
+        result = resp.json()
+        if result.get("ok") is True:
+            return True
+        print(f"Sheet rejected the rows: {result}")
+        return False
+    except Exception as e:
+        print(f"Error saving to sheet: {e}")
+        return False
+
+
 @app.route('/webhook', methods=['POST'])
 def webhook():
     """Receive WhatsApp messages from Pluggzy"""
+    if WEBHOOK_KEY and request.args.get("key") != WEBHOOK_KEY:
+        return jsonify({"status": "error", "message": "unauthorized"}), 401
+
     try:
         data = request.get_json()
 
@@ -171,8 +215,14 @@ def webhook():
         # Calculate wages
         total_wage = calculate_wages(bill["products"])
 
-        # TODO: Update Google Sheets with this data
+        saved = save_to_sheet(bill, sender)
+
         # TODO: Send WhatsApp reply via Pluggzy
+
+        if saved:
+            save_line = "Your bill has been saved to Google Sheets."
+        else:
+            save_line = "WARNING: your bill could NOT be saved. Please tell the manager."
 
         response_text = f"""✅ Bill received!
 
@@ -181,14 +231,15 @@ Worker: {bill['worker']}
 Products: {len(bill['products'])}
 Total Wage: ₹{total_wage}
 
-Your data has been saved to Google Sheets."""
+{save_line}"""
 
         return jsonify({
-            "status": "success",
+            "status": "success" if saved else "error",
+            "saved": saved,
             "message": response_text,
             "bill_data": bill,
             "total_wage": total_wage
-        }), 200
+        }), (200 if saved else 502)
 
     except Exception as e:
         return jsonify({
