@@ -1,1 +1,1 @@
-web: gunicorn bill_bot:app
+web: python bill_bot.py
