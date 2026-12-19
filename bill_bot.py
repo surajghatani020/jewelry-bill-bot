@@ -1,13 +1,13 @@
 """
-WhatsApp Bill Bot - Receives bill messages, processes them, updates Google Sheets
+WhatsApp Bill Bot - Receives bill messages, processes them, saves them to Google Sheets
 Works with Pluggzy MCP and Claude AI
 """
 
 from flask import Flask, request, jsonify
 from datetime import datetime, timezone, timedelta
-import json
 import os
 import re
+import unicodedata
 import requests
 
 app = Flask(__name__)
@@ -18,130 +18,185 @@ SHEETS_SECRET = os.getenv("SHEETS_SECRET")  # must match the secret inside the A
 WEBHOOK_KEY = os.getenv("WEBHOOK_KEY")  # if set, /webhook requires ?key=<this value>
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# 52 Jewelry Products with Wage Rates (from earlier setup)
-PRODUCTS = {
-    "mala (beads)": {"nepali": "माला", "wage": 15},
-    "ring": {"nepali": "औंठी", "wage": 25},
-    "earring": {"nepali": "कान्छी", "wage": 20},
-    "pendant": {"nepali": "पेन्डेन्ट", "wage": 30},
-    "bracelet": {"nepali": "कंगन", "wage": 22},
-    "necklace": {"nepali": "हार", "wage": 40},
-    "anklet": {"nepali": "पैजनी", "wage": 18},
-    "brooch": {"nepali": "ब्रोच", "wage": 28},
-    "locket": {"nepali": "लकेट", "wage": 32},
-    "chain": {"nepali": "चेन", "wage": 12},
-    "bangle": {"nepali": "चूडी", "wage": 20},
-    "kada": {"nepali": "कड़ा", "wage": 25},
-    "churi": {"nepali": "चूरी", "wage": 15},
-    "kara": {"nepali": "कडा", "wage": 26},
-    "torque": {"nepali": "टॉर्क", "wage": 35},
-    "collar": {"nepali": "कॉलर", "wage": 38},
-    "yoke": {"nepali": "जुआ", "wage": 29},
-    "tiara": {"nepali": "टियारा", "wage": 50},
-    "crown": {"nepali": "मुकुट", "wage": 60},
-    "hair pin": {"nepali": "बालको पिन", "wage": 12},
-    "nose ring": {"nepali": "नाकको गहना", "wage": 18},
-    "lip ring": {"nepali": "ओठको गहना", "wage": 16},
-    "finger ring": {"nepali": "औंठी", "wage": 24},
-    "toe ring": {"nepali": "पैरको औंठी", "wage": 14},
-    "waist chain": {"nepali": "कमरको चेन", "wage": 28},
-    "waist belt": {"nepali": "कमरको पेटी", "wage": 32},
-    "shoulder plate": {"nepali": "काँधको प्लेट", "wage": 42},
-    "arm band": {"nepali": "बाहुको पट्टी", "wage": 26},
-    "wrist band": {"nepali": "कलाइको पट्टी", "wage": 22},
-    "ankle band": {"nepali": "खुट्टाको पट्टी", "wage": 20},
-    "thigh band": {"nepali": "जङ्घाको पट्टी", "wage": 24},
-    "temple ornament": {"nepali": "मन्दिरको गहना", "wage": 36},
-    "forehead ornament": {"nepali": "मुखको गहना", "wage": 40},
-    "eye ornament": {"nepali": "आँखोको गहना", "wage": 38},
-    "ear plug": {"nepali": "कान प्लग", "wage": 16},
-    "ear hook": {"nepali": "कान हुक", "wage": 18},
-    "ear chain": {"nepali": "कानको चेन", "wage": 20},
-    "ear cuff": {"nepali": "कान कफ", "wage": 19},
-    "neck choker": {"nepali": "घाँटीको चोकर", "wage": 32},
-    "neck pendant": {"nepali": "घाँटीको पेन्डेन्ट", "wage": 34},
-    "chest plate": {"nepali": "छातीको प्लेट", "wage": 44},
-    "back pendant": {"nepali": "पछाडिको पेन्डेन्ट", "wage": 38},
-    "waist ornament": {"nepali": "कमरको गहना", "wage": 30},
-    "hip chain": {"nepali": "कूल्हाको चेन", "wage": 26},
-    "leg chain": {"nepali": "लङ्गको चेन", "wage": 24},
-    "foot chain": {"nepali": "खुट्टाको चेन", "wage": 22},
-    "hand ornament": {"nepali": "हातको गहना", "wage": 28},
-    "finger band": {"nepali": "औंठीको पट्टी", "wage": 20},
-    "thumb ring": {"nepali": "बड्ठो औंठी", "wage": 22},
-    "palm ornament": {"nepali": "हथेलीको गहना", "wage": 25},
-    "wrist ornament": {"nepali": "कलाइको गहना", "wage": 26},
-    "body chain": {"nepali": "शरीरको चेन", "wage": 50},
-}
+FORMAT_HELP = (
+    "Please send the bill like this:\n"
+    "BILL\n"
+    "Date: 2026-12-19\n"
+    "Worker: Ramesh\n"
+    "Product: 25\n"
+    "Qty: 10\n"
+    "Weight: 25g\n"
+    "(Product = the number from the product list. Repeat Product/Qty/Weight for each product.)"
+)
+
+# The 52 real products, copied from the "Products Reference" tab of the Google Sheet:
+# (number, name, wage per piece in rupees). If a rate changes, change it here AND in the sheet.
+# Some names appear twice with different wages (e.g. #5 and #21), so workers use the NUMBER.
+PRODUCTS = [
+    (1, "साइड पिस", 150),
+    (2, "C लकेट", 200),
+    (3, "डसमल", 200),
+    (4, "मयूर लकेट", 250),
+    (5, "स्टार हार", 300),
+    (6, "चिम्टी", 250),
+    (7, "कुन्दन जीडी", 85),
+    (8, "नथिया", 800),
+    (9, "कली फूल जीडी", 100),
+    (10, "कान्छी तिलहरी", 300),
+    (11, "कलशा जीडी", 450),
+    (12, "सोली जीडी", 800),
+    (13, "गुच्छा", 300),
+    (14, "पायल लकेट", 250),
+    (15, "चन्द्रमा", 250),
+    (16, "बेबी लकेट", 250),
+    (17, "हरफुली", 250),
+    (18, "बिन्डी हार", 500),
+    (19, "लकेट", 250),
+    (20, "डबल चन्द्रमा", 300),
+    (21, "स्टार हार", 500),
+    (22, "३ पिस लकेट", 300),
+    (23, "साइड पिस", 150),
+    (24, "कुन्दनी लकेट", 250),
+    (25, "औँठी", 200),
+    (26, "टप", 200),
+    (27, "पिस हार", 500),
+    (28, "नवरत्न लकेट", 250),
+    (29, "खुकुरी", 200),
+    (30, "छड्के", 500),
+    (31, "जन्तर", 500),
+    (32, "मायालु", 200),
+    (33, "श्रीफल", 450),
+    (34, "किरकिरे बेली जीडी", 800),
+    (35, "पञ्चरत्ने चुरा", 800),
+    (36, "बेबी लकेट", 200),
+    (37, "मायालु", 200),
+    (38, "नवरत्न औँठी", 200),
+    (39, "पाइप लकेट", 250),
+    (40, "नवरत्न चन्द्रमा", 250),
+    (41, "गुच्छा", 300),
+    (42, "डबल चन्द्रमा", 300),
+    (43, "स्टार हार (STR)", 500),
+    (44, "स्टेप मङ्गलसूत्र", 350),
+    (45, "C लकेट", 250),
+    (46, "चोकर", 500),
+    (47, "८ पिस गुच्छा", 350),
+    (48, "६ पिस स्टार हार", 300),
+    (49, "मुन्द्री बेवा", 100),
+    (50, "आनी लकेट", 150),
+    (51, "१४ पिस फूल टेम्पल हार", 700),
+    (52, "५ पिस फूल टेम्पल हार", 300),
+]
+
+DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+
+def normalize(text):
+    """Make names comparable: same Unicode form, Devanagari digits -> 0-9, one space, lowercase."""
+    text = unicodedata.normalize("NFC", text).translate(DIGITS)
+    return " ".join(text.lower().split())
+
+
+PRODUCT_BY_NUMBER = {p[0]: p for p in PRODUCTS}
+PRODUCTS_BY_NAME = {}
+for _p in PRODUCTS:
+    PRODUCTS_BY_NAME.setdefault(normalize(_p[1]), []).append(_p)
+
+
+def find_product(text):
+    """Look a product up by number or by name. Returns (product, None) or (None, error message).
+    Never guesses: a name that has two different wages is rejected."""
+    key = normalize(text)
+    if re.fullmatch(r"[0-9]+", key):
+        product = PRODUCT_BY_NUMBER.get(int(key))
+        if not product:
+            return None, f"Product number {key} does not exist. Use a number from 1 to {len(PRODUCTS)}."
+        return product, None
+
+    matches = PRODUCTS_BY_NAME.get(key, [])
+    if not matches:
+        return None, f"Product '{text}' was not found. Please use the product number from the list."
+    if len({p[2] for p in matches}) > 1:
+        options = ", ".join(f"#{p[0]} (Rs {p[2]})" for p in matches)
+        return None, f"'{text}' has more than one rate: {options}. Please write the product number instead."
+    return matches[0], None
+
+
+def finish_block(block, bill):
+    """Check one Product/Qty/Weight block and add it to the bill. Returns an error message or None."""
+    product, error = find_product(block["name"])
+    if error:
+        return error
+    number, name, wage = product
+    label = f"#{number} {name}"
+
+    qty_text = normalize(block["qty"] or "")
+    if not re.fullmatch(r"[0-9]+", qty_text) or int(qty_text) < 1:
+        return f"Qty for {label} must be a whole number like 10."
+    if not block["weight"]:
+        return f"Weight is missing for {label}."
+
+    bill["products"].append({
+        "no": number,
+        "name": name,
+        "qty": int(qty_text),
+        "weight": block["weight"],
+        "wage_per_piece": wage,
+    })
+    return None
 
 
 def parse_bill_message(text):
-    """Parse WhatsApp bill message into structured data"""
-    try:
-        lines = text.strip().split('\n')
+    """Parse a WhatsApp bill. Returns (bill, None) or (None, error message).
+    Anything it cannot read clearly rejects the WHOLE bill, so wages are never silently wrong."""
+    lines = [line.strip() for line in (text or "").strip().split("\n") if line.strip()]
+    if not lines or lines[0].upper() != "BILL":
+        return None, "The message must start with the word BILL."
 
-        # Remove empty lines and lowercase for processing
-        lines = [line.strip() for line in lines if line.strip()]
+    bill = {"date": None, "worker": None, "products": []}
+    block = None  # the Product/Qty/Weight group currently being read
 
-        if not lines or lines[0].upper() != "BILL":
-            return None
+    for line in lines[1:]:
+        if ":" not in line:
+            return None, f"I could not understand this line: '{line}'."
+        key, value = line.split(":", 1)
+        key, value = key.strip().upper(), value.strip()
 
-        bill_data = {
-            "date": None,
-            "worker": None,
-            "products": []
-        }
+        if key == "DATE":
+            if bill["date"]:
+                return None, "Date appears twice."
+            bill["date"] = value
+        elif key == "WORKER":
+            if bill["worker"]:
+                return None, "Worker appears twice."
+            bill["worker"] = value
+        elif key == "PRODUCT":
+            if block:
+                error = finish_block(block, bill)
+                if error:
+                    return None, error
+            block = {"name": value, "qty": None, "weight": None}
+        elif key in ("QTY", "WEIGHT"):
+            if block is None:
+                return None, f"{key.title()} must come after a Product line."
+            field = key.lower()
+            if block[field] is not None:
+                return None, f"{key.title()} appears twice for the same product."
+            block[field] = value
+        else:
+            return None, f"I could not understand this line: '{line}'."
 
-        i = 1
-        while i < len(lines):
-            line = lines[i]
+    if block:
+        error = finish_block(block, bill)
+        if error:
+            return None, error
 
-            # Parse Date
-            if line.upper().startswith("DATE:"):
-                bill_data["date"] = line.split(":", 1)[1].strip()
-
-            # Parse Worker Name
-            elif line.upper().startswith("WORKER:"):
-                bill_data["worker"] = line.split(":", 1)[1].strip()
-
-            # Parse Product (new product block)
-            elif line.upper().startswith("PRODUCT:"):
-                product_name = line.split(":", 1)[1].strip().lower()
-
-                # Look ahead for Qty and Weight
-                qty = None
-                weight = None
-
-                # Check next lines
-                j = i + 1
-                while j < len(lines) and j < i + 3:
-                    next_line = lines[j]
-                    if next_line.upper().startswith("QTY:"):
-                        qty = next_line.split(":", 1)[1].strip()
-                    elif next_line.upper().startswith("WEIGHT:"):
-                        weight = next_line.split(":", 1)[1].strip()
-                    j += 1
-
-                # Validate product
-                if product_name in PRODUCTS and qty and weight:
-                    bill_data["products"].append({
-                        "product": product_name,
-                        "qty": int(qty),
-                        "weight": weight,
-                        "wage_per_piece": PRODUCTS[product_name]["wage"]
-                    })
-                    i = j - 1
-
-            i += 1
-
-        # Validate complete bill
-        if bill_data["date"] and bill_data["worker"] and bill_data["products"]:
-            return bill_data
-        return None
-
-    except Exception as e:
-        print(f"Error parsing message: {e}")
-        return None
+    if not bill["date"]:
+        return None, "Date is missing."
+    if not bill["worker"]:
+        return None, "Worker name is missing."
+    if not bill["products"]:
+        return None, "No products found in the bill."
+    return bill, None
 
 
 def calculate_wages(products):
@@ -163,7 +218,7 @@ def save_to_sheet(bill, sender):
         [
             bill["date"],
             bill["worker"],
-            p["product"],
+            f"{p['name']} (#{p['no']})",
             p["qty"],
             p["wage_per_piece"],
             p["qty"] * p["wage_per_piece"],
@@ -197,24 +252,19 @@ def webhook():
         return jsonify({"status": "error", "message": "unauthorized"}), 401
 
     try:
-        data = request.get_json()
-
-        # Extract message details
+        data = request.get_json(silent=True) or {}
         message_text = data.get("text", "")
         sender = data.get("sender", "")
 
-        # Parse bill
-        bill = parse_bill_message(message_text)
-
-        if not bill:
+        bill, error = parse_bill_message(message_text)
+        if error:
             return jsonify({
                 "status": "error",
-                "message": "Invalid bill format. Please follow the template: BILL, Date, Worker, Product, Qty, Weight"
+                "saved": False,
+                "message": f"{error}\n\n{FORMAT_HELP}",
             }), 400
 
-        # Calculate wages
         total_wage = calculate_wages(bill["products"])
-
         saved = save_to_sheet(bill, sender)
 
         # TODO: Send WhatsApp reply via Pluggzy
@@ -224,14 +274,18 @@ def webhook():
         else:
             save_line = "WARNING: your bill could NOT be saved. Please tell the manager."
 
-        response_text = f"""✅ Bill received!
-
-Date: {bill['date']}
-Worker: {bill['worker']}
-Products: {len(bill['products'])}
-Total Wage: ₹{total_wage}
-
-{save_line}"""
+        product_lines = "\n".join(
+            f"- #{p['no']} {p['name']} x {p['qty']} = Rs {p['qty'] * p['wage_per_piece']}"
+            for p in bill["products"]
+        )
+        response_text = (
+            "✅ Bill received!\n\n"
+            f"Date: {bill['date']}\n"
+            f"Worker: {bill['worker']}\n"
+            f"{product_lines}\n\n"
+            f"Total Wage: Rs {total_wage}\n\n"
+            f"{save_line}"
+        )
 
         return jsonify({
             "status": "success" if saved else "error",
@@ -244,6 +298,7 @@ Total Wage: ₹{total_wage}
     except Exception as e:
         return jsonify({
             "status": "error",
+            "saved": False,
             "message": str(e)
         }), 500
 
