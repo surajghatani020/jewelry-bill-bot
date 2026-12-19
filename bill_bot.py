@@ -1,19 +1,4 @@
-from flask import Flask, jsonify
-import os
-
-app = Flask(__name__)
-
-@app.route('/health', methods=['GET'])
-def health():
-    return jsonify({"status": "healthy", "message": "Bot is running!"})
-
-@app.route('/webhook', methods=['POST'])
-def webhook():
-    return jsonify({"status": "received", "message": "Webhook endpoint working"})
-
-if __name__ == '__main__':
-    port = int(os.getenv('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=False)"""
+"""
 WhatsApp Bill Bot - Receives bill messages, processes them, updates Google Sheets
 Works with Pluggzy MCP and Claude AI
 """
